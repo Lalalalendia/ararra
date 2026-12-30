@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 
@@ -117,6 +118,15 @@ class TranslationWorker:
                 snapshot = self.library.current_context(managed)
                 predecessor = managed.predecessor
                 if snapshot is None:
+                    # Atom recovery owns the entire paid request boundary, not
+                    # just translation packets. A missing/stale shared context
+                    # must not cause another provider request after final proof.
+                    finalize_only = (
+                        data.get("transport") == "atoms_v1"
+                        and checkpoint.phase(hashlib.sha256(
+                            data["source_html"].encode("utf-8"),
+                        ).hexdigest()) == "finalize_only"
+                    )
                     self.store.record_event(jid, token, 'context_preparing', 'server-owned windowed preflight')
                     context_calls_before = getattr(provider, "completed_calls", 0)
                     snapshot = await generate_chapter_context(
@@ -124,6 +134,7 @@ class TranslationWorker:
                         on_event=lambda stage, detail: self.store.record_event(jid, token, stage, detail),
                         is_cancelled=lambda: self.store.cancellation_requested(jid, token),
                         checkpoint=checkpoint,
+                        allow_provider=not finalize_only,
                     )
                     if self.store.cancellation_requested(jid, token):
                         raise TranslationCancelled('Translation cancelled during context preflight')

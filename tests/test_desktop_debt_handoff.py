@@ -352,3 +352,125 @@ def test_two_unexpected_local_finalization_failures_cannot_spin_forever(
         assert con.execute(
             "SELECT COUNT(*) FROM atom_job_checkpoints WHERE job_id=?", (job["id"],)
         ).fetchone()[0] == 0
+
+
+
+@pytest.mark.parametrize("recovery_case,expected_status", [
+    ("missing_snapshot", "completed"),
+    ("changed_predecessor", "failed"),
+    ("missing_checkpoint", "failed"),
+])
+def test_managed_finalize_only_never_rebills_context(
+    tmp_path, monkeypatch, recovery_case, expected_status,
+):
+    """The book-managed prepass must obey the same zero-request recovery gate."""
+    from chaptera_server.library import BookLibrary
+
+    clock = [1000.0]
+    monkeypatch.setattr(storage, "time", SimpleNamespace(time=lambda: clock[0]))
+    db = tmp_path / "managed-finalize.db"
+    store = QueueStore(db)
+    library = BookLibrary(store)
+    library.create_book("book", "Synthetic novel", owner_member_id="mod")
+    library.put_chapter(
+        "book", "previous", chapter_index=1, chapter_path="Text/1.xhtml",
+        source_html="<p>李明到了城堡。</p>", expected_revision=0,
+    )
+    library.accept_translation(
+        "book", "previous", "<p>Ли Мин прибыл в замок.</p>",
+        expected_revision=0, expected_source_revision=1,
+    )
+    source = "<body><p>世界。</p></body>"
+    library.put_chapter(
+        "book", "current", chapter_index=2, chapter_path="Text/2.xhtml",
+        source_html=source, expected_revision=0,
+    )
+    job = store.create_job("mod", library.new_job(
+        "book", "current", source_language="Chinese", target_language="Russian",
+        style_instructions="", max_attempts=1, transport="atoms_v1",
+    ))
+
+    class Provider:
+        def __init__(self):
+            self.requests = []
+
+        async def generate(self, request):
+            self.requests.append(request)
+            if request.chapter_id.startswith("context:"):
+                context = {
+                    "summary": "Мир.", "pov": "Третье лицо",
+                    "tone_and_register": "нейтральный",
+                    "setting": [], "active_entities": [], "relationships": [],
+                    "important_events": [], "continuity_in": [],
+                    "continuity_out": [], "ambiguous_references": [],
+                    "reveal_constraints": [], "semantic_terms": [],
+                }
+                return json.dumps({"c0": context}, ensure_ascii=False)
+            return json.dumps({
+                "segments": packet_segments(request.source_html_with_markers),
+            }, ensure_ascii=False)
+
+    original = core_service.finalize_publication_html
+
+    def crash_after_proof(*args, **kwargs):
+        raise RuntimeError("synthetic failure after source proof")
+
+    monkeypatch.setattr(core_service, "finalize_publication_html", crash_after_proof)
+    provider = Provider()
+    assert asyncio.run(TranslationWorker(store, provider).run_once())
+    assert len(provider.requests) == 2  # one context window, one atom packet
+    assert store.get_job(job["id"])["status"] == "retry_wait"
+    with store._connect() as con:
+        assert con.execute(
+            "SELECT phase FROM atom_recovery_state WHERE job_id=?", (job["id"],),
+        ).fetchone()["phase"] == "finalize_only"
+        assert con.execute(
+            "SELECT COUNT(*) FROM atom_job_checkpoints WHERE job_id=?", (job["id"],),
+        ).fetchone()[0] == 2
+
+    if recovery_case == "changed_predecessor":
+        library.accept_translation(
+            "book", "previous", "<p>Ли Мин вернулся домой.</p>",
+            expected_revision=1, expected_source_revision=1,
+        )
+    else:
+        with store._connect() as con:
+            con.execute(
+                "DELETE FROM chapter_context_snapshots WHERE book_id=? AND chapter_id=?",
+                ("book", "current"),
+            )
+            if recovery_case == "missing_checkpoint":
+                con.execute("DELETE FROM atom_job_checkpoints WHERE job_id=?", (job["id"],))
+
+    monkeypatch.setattr(core_service, "finalize_publication_html", original)
+
+    class Forbidden:
+        calls = 0
+
+        async def generate(self, request):
+            self.calls += 1
+            pytest.fail("finalize_only must forbid even context-preflight generation")
+
+    clock[0] += 16
+    restarted = QueueStore(db)
+    forbidden = Forbidden()
+    assert asyncio.run(TranslationWorker(restarted, forbidden).run_once())
+    assert forbidden.calls == 0
+    outcome = restarted.get_job(job["id"])
+    assert outcome["status"] == expected_status
+    if expected_status == "completed":
+        assert outcome["translated_html"] == source.replace("世界", "Мир")
+        assert any(
+            event["stage"] == "context_window_checkpoint_hit"
+            for event in restarted.events(job["id"])
+        )
+    else:
+        assert outcome["translated_html"] is None
+        assert "finalize_only" in outcome["last_error"]
+    with restarted._connect() as con:
+        assert con.execute(
+            "SELECT COUNT(*) FROM atom_job_checkpoints WHERE job_id=?", (job["id"],),
+        ).fetchone()[0] == 0
+        assert con.execute(
+            "SELECT COUNT(*) FROM atom_recovery_state WHERE job_id=?", (job["id"],),
+        ).fetchone()[0] == 0

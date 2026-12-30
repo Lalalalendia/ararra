@@ -235,3 +235,19 @@ Offline tests: 14 доменов, 13 долгов, 12 repair-запросов в
 при `max_attempts=1` без нового API; пропажа checkpoint,
 смена source/model/lease — fail closed; три повторных сбоя
 сборки завершают задачу и очищают приватные копии.
+
+
+## RE-06 — book-managed finalize-only context recovery
+
+The server context prepass also obeys the atom recovery phase. If the shared
+chapter-context snapshot is missing or stale after the source proof was marked
+`finalize_only`, the worker checks the exact job/model/raw source fingerprint
+before rebuilding context. Each required context window may be replayed and
+validated from its job-private checkpoint, but no provider request is allowed.
+An unchanged context can be reconstructed after loss of the shared snapshot;
+a changed predecessor or missing matching proof fails closed. This does not
+promote generated drafts to accepted translations or change the default
+transport. No database schema, new scheduler, API routes or credentials are
+introduced. Regression tests exercise the real managed worker and SQLite after
+a synthetic local finalization failure with a provider that forbids every
+request on restart.
