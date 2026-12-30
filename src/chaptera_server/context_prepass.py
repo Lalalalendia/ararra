@@ -166,7 +166,8 @@ def _merge_windows(rows: list[dict], *, source_text: str) -> tuple[dict, list[di
 
 async def generate_chapter_context(provider, inputs: ContextInputs, *, on_event: ContextEvent | None = None,
                                    is_cancelled: Callable[[], bool] | None = None,
-                                   checkpoint: AtomCheckpoint | None = None) -> dict:
+                                   checkpoint: AtomCheckpoint | None = None,
+                                   allow_provider: bool = True) -> dict:
     source_text = BeautifulSoup(inputs.source_html, 'html.parser').get_text(' ', strip=True)
     windows = source_windows(source_text)
     glossary = scoped_glossary(inputs.glossary, inputs.glossary_versions,
@@ -233,6 +234,11 @@ async def generate_chapter_context(provider, inputs: ContextInputs, *, on_event:
                 on_event('context_window_checkpoint_hit', f'{index}/{total}')
             raw = cached
         else:
+            if not allow_provider:
+                raise ContextPrepassUnserviceable(
+                    'finalize_only: source-owned context checkpoint missing or changed; '
+                    'Gemini generation forbidden'
+                )
             raw = await provider.generate(ProviderRequest(
                 chapter_id=f'context:{inputs.book_id}:{inputs.chapter_id}:w{index}of{total}',
                 prompt=prompt, source_html_with_markers='', unit_count=0,
